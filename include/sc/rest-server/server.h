@@ -177,6 +177,26 @@ namespace sc::rest_server {
         // so a client can't claim another. Before run().
         void trusted_proxies(std::vector<std::string> addresses);
 
+        // The headers every answer carries, the routes', the documentation's, /usage's and oatpp's
+        // own errors (a method or path no route has, a request oatpp can't read) alike. By default
+        // (since 3.2.0):
+        //   Server: api                                   (oatpp's own says its name and version)
+        //   Strict-Transport-Security: max-age=31536000
+        //   X-Content-Type-Options: nosniff
+        //   X-Frame-Options: DENY
+        //   Content-Security-Policy: frame-ancestors 'none'
+        // Each is matched by name, case ignored. Before run().
+        //
+        // HSTS's max-age; 0 s leaves the header out (a server that's only reached over plain HTTP,
+        // nothing in front of it adding TLS).
+        void strict_transport_security(std::chrono::seconds max_age);
+        // Sets one of those headers, or adds another; an empty value leaves the header out. Server
+        // can't be left out, as oatpp then sends its own: its value is said instead. Throws
+        // std::invalid_argument for a name that isn't a header name (letters, digits and
+        // !#$%&'*+-.^_`|~), a value with a control character, an empty Server, or Content-Type
+        // or Content-Length (each answer's own).
+        void response_header(std::string name, std::string value);
+
         // The documentation's group for the routes added after this (until the next group()): Swagger
         // UI shows each group as a section, and the list at / gives each a heading. Routes without
         // one, the library's own among them, are "General", first; then the groups in the order

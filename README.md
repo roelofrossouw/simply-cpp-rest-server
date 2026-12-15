@@ -362,6 +362,40 @@ server.trusted_proxies({});                          // believe none
 Apache's `ProxyPass` sends the header by default; nginx needs
 `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`.
 
+## Response headers
+
+Since 3.2.0 every answer carries these headers: the routes', the
+documentation's, `/usage`'s, and oatpp's own errors (a method or path no route
+has, a request it can't read):
+
+```
+Server: api
+Strict-Transport-Security: max-age=31536000
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Content-Security-Policy: frame-ancestors 'none'
+```
+
+oatpp always sends a `Server` header and would say its name and version
+(`oatpp/1.3.0`), so it gets a neutral one instead. oatpp's own errors answer
+`{"error": "Not Found"}` (JSON) and no longer name oatpp or repeat the path.
+Status lines carry the usual reason phrase (`200 OK`, `404 Not Found`), not
+`Response`. The `frame-ancestors` policy only stops the pages being framed;
+`/docs` still loads Swagger UI from its CDN.
+
+Change them before `run()`:
+
+```cpp
+server.strict_transport_security(std::chrono::seconds{0}); // leave HSTS out: plain HTTP only
+server.response_header("Server", "orders");               // another neutral name (can't be left out)
+server.response_header("X-Frame-Options", "");             // an empty value leaves a header out
+server.response_header("Referrer-Policy", "no-referrer");  // or adds another
+```
+
+Names are matched with case ignored. A name that isn't a header name, a value
+with a control character, an empty `Server`, or `Content-Type` and
+`Content-Length` (each answer's own) throw `std::invalid_argument`.
+
 ## Logging
 
 oatpp, underneath, writes its errors and warnings to stderr; since 1.3.2 not its

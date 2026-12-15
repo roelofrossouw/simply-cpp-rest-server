@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 
 #include <arpa/inet.h>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -111,6 +112,30 @@ namespace {
         }
         close(socket_fd);
         return response;
+    }
+
+    // The response's head (status line and headers), lowercased, with a leading \r\n so a header is found as "\r\nname: value\r\n".
+    std::string head_of(const std::string &response) {
+        auto head = "\r\n" + response.substr(0, response.find("\r\n\r\n") + 2);
+        for (auto &c: head) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return head;
+    }
+
+    // The default headers every answer carries, and no oatpp in it.
+    bool has_default_headers(const std::string &response) {
+        const auto head = head_of(response);
+        const auto once = [&](const std::string &line) {
+            const auto first = head.find(line);
+            return first != std::string::npos && head.find(line, first + 1) == std::string::npos;
+        };
+        return once("\r\nserver: ") && once("\r\nstrict-transport-security: ") && once("\r\nx-content-type-options: ") &&
+               once("\r\nx-frame-options: ") && once("\r\ncontent-security-policy: ") &&
+               head.find("\r\nserver: api\r\n") != std::string::npos &&
+               head.find("\r\nstrict-transport-security: max-age=31536000\r\n") != std::string::npos &&
+               head.find("\r\nx-content-type-options: nosniff\r\n") != std::string::npos &&
+               head.find("\r\nx-frame-options: deny\r\n") != std::string::npos &&
+               head.find("\r\ncontent-security-policy: frame-ancestors 'none'\r\n") != std::string::npos &&
+               response.find("oatpp") == std::string::npos;
     }
 
     json response_body(const std::string &response) {
@@ -494,6 +519,31 @@ int main() {
         CHECK(request(port, "GET", "/").find("GET  /usage") != std::string::npos); // listed
     }
 
+    SECTION("Every answer carries the security headers, and no oatpp: routes, documentation, 401, 404, oatpp's errors");
+    {
+        const auto ok = request(port, "GET", "/health");
+        CHECK(ok.starts_with("HTTP/1.1 200 OK\r\n"));
+        CHECK(has_default_headers(ok));
+        CHECK(has_default_headers(request(port, "GET", "/")));
+        CHECK(has_default_headers(request(port, "GET", "/docs")));
+        CHECK(has_default_headers(request(port, "GET", "/openapi.json")));
+        CHECK(has_default_headers(request(port, "GET", "/usage")));
+        const auto refused = request(port, "GET", "/protected");
+        CHECK(refused.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+        CHECK(has_default_headers(refused));
+        const auto missing = request(port, "GET", "/nothing");
+        CHECK(missing.starts_with("HTTP/1.1 404 Not Found\r\n"));
+        CHECK(has_default_headers(missing));
+        // A method no route has: oatpp's own 404, through its error handler (as is the 400 for a request
+        // oatpp can't read, which skips the response interceptors: the error handler puts the headers on too)
+        const auto unrouted = request(port, "DELETE", "/health");
+        CHECK(unrouted.starts_with("HTTP/1.1 404 Not Found\r\n"));
+        CHECK(has_default_headers(unrouted));
+        CHECK_EQ(response_body(unrouted), (json{{"error", "Not Found"}}));
+        CHECK(unrouted.find("/health") == std::string::npos); // the path isn't repeated
+        CHECK(request(port, "GET", "/csv").find("Content-Type: text/csv; charset=utf-8\r\n") != std::string::npos); // kept
+    }
+
     server.stop();
     server_thread.join();
 
@@ -525,6 +575,37 @@ int main() {
         CHECK(plain.usage_metrics().find("route=\"/health\",status=\"200\"} 1") != std::string::npos);
         CHECK_THROWS_AS(plain.show_usage(true), std::logic_error); // not while running
         plain.stop();
+        serving.join();
+    }
+
+    SECTION("Response headers changed: HSTS off, another Server, one added, one left out; bad ones refused");
+    {
+        const int header_port = available_port();
+        sc::rest_server::server changed{{"127.0.0.1", header_port}};
+        changed.documentation(false);
+        changed.strict_transport_security(std::chrono::seconds{0});
+        changed.response_header("server", "edge");          // case ignored: replaces Server
+        changed.response_header("X-Frame-Options", "");     // left out
+        changed.response_header("Referrer-Policy", "no-referrer");
+        CHECK_THROWS_AS(changed.response_header("Server", ""), std::invalid_argument);
+        CHECK_THROWS_AS(changed.response_header("Bad Name", "x"), std::invalid_argument);
+        CHECK_THROWS_AS(changed.response_header("X-Injected", "a\r\nSet-Cookie: b"), std::invalid_argument);
+        CHECK_THROWS_AS(changed.response_header("Content-Type", "text/html"), std::invalid_argument);
+        CHECK_THROWS_AS(changed.strict_transport_security(std::chrono::seconds{-1}), std::invalid_argument);
+        changed.get("/health", [](const sc::rest_server::request &) { return sc::rest_server::response{200, "up"}; });
+        std::thread serving{[&changed] { changed.run(); }};
+        CHECK(changed.wait_until_running());
+        for (const auto &answer: {request(header_port, "GET", "/health"), request(header_port, "GET", "/nothing")}) {
+            const auto head = head_of(answer);
+            CHECK(head.find("\r\nserver: edge\r\n") != std::string::npos);
+            CHECK(head.find("strict-transport-security") == std::string::npos);
+            CHECK(head.find("x-frame-options") == std::string::npos);
+            CHECK(head.find("\r\nreferrer-policy: no-referrer\r\n") != std::string::npos);
+            CHECK(head.find("\r\nx-content-type-options: nosniff\r\n") != std::string::npos);
+            CHECK(answer.find("oatpp") == std::string::npos);
+        }
+        CHECK_THROWS_AS(changed.response_header("X-Late", "1"), std::logic_error); // not while running
+        changed.stop();
         serving.join();
     }
 

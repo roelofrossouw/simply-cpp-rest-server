@@ -14,6 +14,8 @@
 #include <oatpp/web/server/HttpConnectionHandler.hpp>
 #include <oatpp/web/server/HttpRequestHandler.hpp>
 #include <oatpp/web/server/HttpRouter.hpp>
+#include <oatpp/web/server/handler/ErrorHandler.hpp>
+#include <oatpp/web/server/interceptor/ResponseInterceptor.hpp>
 
 #include <algorithm>
 #include <iterator>
@@ -543,6 +545,142 @@ namespace {
         client_figures other_;
     };
 
+    // The headers every answer carries (server::response_header()), by name as given; matched
+    // with case ignored.
+    using header_list = std::vector<std::pair<std::string, std::string>>;
+
+    bool same_header(const std::string_view a, const std::string_view b) {
+        return std::ranges::equal(a, b, [](const char x, const char y) {
+            return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+        });
+    }
+
+    header_list default_headers() {
+        return {{"Server", "api"},
+                {"Strict-Transport-Security", "max-age=31536000"},
+                {"X-Content-Type-Options", "nosniff"},
+                {"X-Frame-Options", "DENY"},
+                {"Content-Security-Policy", "frame-ancestors 'none'"}};
+    }
+
+    void put_headers(oatpp::web::protocol::http::outgoing::Response &response, const header_list &headers) {
+        for (const auto &[name, value]: headers) response.putOrReplaceHeader(name.c_str(), value.c_str());
+    }
+
+    // The reason phrase for a status line: oatpp's would be whatever the response was made with.
+    const char *reason_phrase(const int status) {
+        switch (status) {
+            case 100: return "Continue";
+            case 101: return "Switching Protocols";
+            case 200: return "OK";
+            case 201: return "Created";
+            case 202: return "Accepted";
+            case 204: return "No Content";
+            case 206: return "Partial Content";
+            case 301: return "Moved Permanently";
+            case 302: return "Found";
+            case 303: return "See Other";
+            case 304: return "Not Modified";
+            case 307: return "Temporary Redirect";
+            case 308: return "Permanent Redirect";
+            case 400: return "Bad Request";
+            case 401: return "Unauthorized";
+            case 402: return "Payment Required";
+            case 403: return "Forbidden";
+            case 404: return "Not Found";
+            case 405: return "Method Not Allowed";
+            case 406: return "Not Acceptable";
+            case 408: return "Request Timeout";
+            case 409: return "Conflict";
+            case 410: return "Gone";
+            case 411: return "Length Required";
+            case 412: return "Precondition Failed";
+            case 413: return "Content Too Large";
+            case 414: return "URI Too Long";
+            case 415: return "Unsupported Media Type";
+            case 416: return "Range Not Satisfiable";
+            case 422: return "Unprocessable Content";
+            case 423: return "Locked";
+            case 425: return "Too Early";
+            case 428: return "Precondition Required";
+            case 429: return "Too Many Requests";
+            case 431: return "Request Header Fields Too Large";
+            case 451: return "Unavailable For Legal Reasons";
+            case 500: return "Internal Server Error";
+            case 501: return "Not Implemented";
+            case 502: return "Bad Gateway";
+            case 503: return "Service Unavailable";
+            case 504: return "Gateway Timeout";
+            case 505: return "HTTP Version Not Supported";
+            default: break;
+        }
+        if (status < 200) return "Informational";
+        if (status < 300) return "Success";
+        if (status < 400) return "Redirection";
+        if (status < 500) return "Client Error";
+        return "Server Error";
+    }
+
+    // Puts the headers on every answer that reaches the response interceptors: the routes' and
+    // oatpp's 404 for a path or method no route has.
+    class header_interceptor final : public oatpp::web::server::interceptor::ResponseInterceptor {
+    public:
+        explicit header_interceptor(std::shared_ptr<const header_list> headers) : headers_(std::move(headers)) {
+        }
+
+        std::shared_ptr<OutgoingResponse> intercept(const std::shared_ptr<IncomingRequest> &,
+                                                    const std::shared_ptr<OutgoingResponse> &response) override {
+            if (response) put_headers(*response, *headers_);
+            return response;
+        }
+
+    private:
+        std::shared_ptr<const header_list> headers_;
+    };
+
+    // oatpp's own errors: in place of its plain-text body naming oatpp and its version, and
+    // repeating the request's path, {"error": "<reason phrase>"}; with the headers, as a request
+    // oatpp can't read (400, 431, ...) never reaches the response interceptors.
+    class error_handler final : public oatpp::web::server::handler::ErrorHandler {
+    public:
+        explicit error_handler(std::shared_ptr<const header_list> headers) : headers_(std::move(headers)) {
+        }
+
+        std::shared_ptr<oatpp::web::protocol::http::outgoing::Response> handleError(const std::exception_ptr &error) override {
+            try {
+                if (error) std::rethrow_exception(error);
+            } catch (oatpp::web::protocol::http::HttpError &http_error) { // getInfo() isn't const
+                return respond(http_error.getInfo().status.code, &http_error.getHeaders());
+            } catch (...) {
+            }
+            return respond(500, nullptr);
+        }
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+        std::shared_ptr<oatpp::web::protocol::http::outgoing::Response>
+        handleError(const oatpp::web::protocol::http::Status &status, const oatpp::String &, const Headers &headers) override {
+            return respond(status.code, &headers);
+        }
+#pragma GCC diagnostic pop
+
+    private:
+        std::shared_ptr<oatpp::web::protocol::http::outgoing::Response> respond(int status, const Headers *headers) const {
+            if (status < 100 || status > 599) status = 500;
+            auto response = oatpp::web::protocol::http::outgoing::ResponseFactory::createResponse(
+                oatpp::web::protocol::http::Status{status, reason_phrase(status)}, json{{"error", reason_phrase(status)}}.dump());
+            response->putHeader(oatpp::web::protocol::http::Header::CONTENT_TYPE, "application/json");
+            response->putHeader(oatpp::web::protocol::http::Header::CONNECTION, oatpp::web::protocol::http::Header::Value::CONNECTION_CLOSE);
+            if (headers) {
+                for (const auto &[name, value]: headers->getAll()) response->putOrReplaceHeader_Unsafe(name, value);
+            }
+            put_headers(*response, *headers_);
+            return response;
+        }
+
+        std::shared_ptr<const header_list> headers_;
+    };
+
     class route_handler final : public oatpp::web::server::HttpRequestHandler {
     public:
         // route is what the usage figures call it: the registered path, "unmatched" for the
@@ -659,7 +797,7 @@ namespace {
             }
             // With its length, so a binary body's zero bytes are kept.
             auto outgoing_response = ResponseFactory::createResponse(
-                oatpp::web::protocol::http::Status{response.status, "Response"},
+                oatpp::web::protocol::http::Status{response.status, reason_phrase(response.status)},
                 oatpp::String(response.body.data(), static_cast<v_buff_size>(response.body.size())));
             outgoing_response->putHeader(oatpp::web::protocol::http::Header::CONTENT_TYPE,
                                          response.content_type.value().c_str());
@@ -732,6 +870,33 @@ public:
     void trusted_proxies(std::vector<std::string> addresses) {
         const auto lock = lock_before_run("REST trusted proxies cannot be changed");
         proxies_ = std::move(addresses);
+    }
+
+    void response_header(std::string name, std::string value) {
+        constexpr std::string_view token_marks = "!#$%&'*+-.^_`|~";
+        if (name.empty() || !std::ranges::all_of(name, [&](const char c) {
+                return std::isalnum(static_cast<unsigned char>(c)) || token_marks.find(c) != std::string_view::npos;
+            })) {
+            throw std::invalid_argument("REST response header name isn't a header name: " + name);
+        }
+        if (std::ranges::any_of(value, [](const char c) { return (static_cast<unsigned char>(c) < 0x20 && c != '\t') || c == 0x7f; })) {
+            throw std::invalid_argument("REST response header value has a control character: " + name);
+        }
+        if (same_header(name, "Content-Type") || same_header(name, "Content-Length")) {
+            throw std::invalid_argument("REST response header is each answer's own: " + name);
+        }
+        if (same_header(name, "Server") && value.empty()) {
+            throw std::invalid_argument("REST Server header can't be left out (oatpp would send its own)");
+        }
+        const auto lock = lock_before_run("REST response headers cannot be changed");
+        const auto found = std::ranges::find_if(headers_, [&](const auto &each) { return same_header(each.first, name); });
+        if (value.empty()) {
+            if (found != headers_.end()) headers_.erase(found);
+        } else if (found != headers_.end()) {
+            *found = {std::move(name), std::move(value)};
+        } else {
+            headers_.emplace_back(std::move(name), std::move(value));
+        }
     }
 
     void show_usage(const bool served) {
@@ -858,6 +1023,9 @@ public:
                     throw;
                 }
                 const auto connection_handler = oatpp::web::server::HttpConnectionHandler::createShared(router);
+                const auto headers = std::make_shared<const header_list>(headers_);
+                connection_handler->setErrorHandler(std::make_shared<error_handler>(headers));
+                connection_handler->addResponseInterceptor(std::make_shared<header_interceptor>(headers));
                 server_ = oatpp::network::Server::createShared(provider, connection_handler);
                 server = server_;
             } catch (const bind_failure &) {
@@ -1225,6 +1393,7 @@ window.onload = () => {
     bool usage_served_ = true;
     std::vector<std::string> proxies_{"127.0.0.1", "::1"};
     bool usage_added_ = false;
+    header_list headers_ = default_headers(); // response_header()
     std::condition_variable state_changed_;
     run_state state_ = run_state::idle;
     std::vector<route> routes_;
@@ -1332,6 +1501,15 @@ void sc::rest_server::server::deprecated(const std::string &method, const std::s
 
 void sc::rest_server::server::trusted_proxies(std::vector<std::string> addresses) {
     implementation_->trusted_proxies(std::move(addresses));
+}
+
+void sc::rest_server::server::strict_transport_security(const std::chrono::seconds max_age) {
+    if (max_age.count() < 0) throw std::invalid_argument("REST Strict-Transport-Security max-age can't be negative");
+    implementation_->response_header("Strict-Transport-Security", max_age.count() == 0 ? std::string{} : "max-age=" + std::to_string(max_age.count()));
+}
+
+void sc::rest_server::server::response_header(std::string name, std::string value) {
+    implementation_->response_header(std::move(name), std::move(value));
 }
 
 void sc::rest_server::server::show_usage(const bool served) {
